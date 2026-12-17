@@ -1,0 +1,293 @@
+---
+title: "WIP Soda Code"
+author: "Michael McCarey"
+date: "2026-12-02"
+output: html_document
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE)
+```
+
+## load in dataset
+```{r dataset loading}
+data <- read.csv("data_rep_for_review.csv")
+```
+## load in packages
+```{r libraries}
+library(ggplot2)
+library(tidyverse)
+library(mirt)
+
+
+## Potential Data Cleaning 
+```{r Data Cleaning}
+# Count missing values in each column
+colSums(is.na(data))
+# there are none
+
+```
+## Exploratory Data Analysis
+```{r EDA}
+# Overall classification accuracy
+overall_accuracy <- data %>%
+  summarise(
+    total_responses = n(),
+    correct_responses = sum(accurate == 1),
+    incorrect_responses = sum(accurate == 0),
+    accuracy_rate = mean(accurate)
+  )
+
+print(overall_accuracy)
+
+
+# how many images did each participant get (4 in 1 wave 8 in 2 waves)
+responses_per_participant <- data %>%
+  group_by(caseid) %>%
+  summarise(
+    number_of_images = n_distinct(image_id),
+    .groups = "drop"
+  )
+
+print(table(responses_per_participant$number_of_images))
+
+# accuracy by political party
+
+accuracy_by_party <- data %>%
+  filter(party_id_r %in% c("Democrat", "Republican")) %>%
+  group_by(party_id_r) %>%
+  summarise(
+    participants = n_distinct(caseid),
+    responses = n(),
+    accuracy_rate = mean(accurate, na.rm = TRUE),
+    .groups = "drop"
+  )
+
+print(accuracy_by_party)
+
+
+# accuracy for each image
+accuracy_by_image <- data %>%
+  group_by(image_id) %>%
+  summarise(
+    responses = n(),
+    accuracy_rate = mean(accurate, na.rm = TRUE),
+    .groups = "drop"
+  ) %>%
+  arrange(accuracy_rate)
+
+print(accuracy_by_image, n = 40)
+
+ggplot(accuracy_by_image,
+       aes(x = reorder(image_id, accuracy_rate),
+           y = accuracy_rate)) +
+  geom_col() +
+  coord_flip() +
+  labs(
+    title = "Classification Accuracy by Political Image",
+    x = "Image",
+    y = "Proportion Correct"
+  ) +
+  theme_minimal()
+
+
+```
+
+## DIF Analysis
+```{r DIF Analysis}
+
+
+
+# Identify each participant's political affiliation
+party_info <- data %>%
+  distinct(caseid, party_id_r)
+
+# Organize data into participant-by-image format
+wide_data <- data %>%
+  select(caseid, image_id, accurate) %>%
+  distinct(caseid, image_id, .keep_all = TRUE) %>%
+  pivot_wider(
+    names_from = image_id,
+    values_from = accurate
+  )
+
+# Add political affiliation
+wide_data <- wide_data %>%
+  left_join(party_info, by = "caseid")
+
+# Keep Democrats and Republicans only
+wide_data <- wide_data %>%
+  filter(party_id_r %in% c("Democrat", "Republican"))
+
+# Create image response matrix
+image_matrix <- wide_data %>%
+  select(-caseid, -party_id_r)
+
+image_matrix <- as.data.frame(image_matrix)
+
+image_matrix[] <- lapply(image_matrix, as.numeric)
+
+image_matrix <- as.matrix(image_matrix)
+
+# Create political party grouping variable
+party <- factor(wide_data$party_id_r)
+
+# Check sample size and number of images
+dim(image_matrix)
+table(party)
+
+
+
+
+irt_model <- mirt(
+  image_matrix,
+  1,
+  itemtype = "Rasch"
+)
+
+# Check model convergence
+extract.mirt(irt_model, "converged")
+
+# Estimate participant classification ability
+participant_ability <- fscores(
+  irt_model,
+  method = "EAP"
+)
+
+# Examine image difficulty estimates
+coef(
+  irt_model,
+  IRTpars = TRUE,
+  simplify = TRUE
+)
+
+
+
+
+# Identify all 40 image names
+item_names <- colnames(image_matrix)
+
+# Constrain image difficulties to be equal across parties
+# Allow overall group means and variances to differ
+
+party_model <- multipleGroup(
+  image_matrix,
+  1,
+  group = party,
+  itemtype = "Rasch",
+  SE = TRUE,
+  invariance = c(
+    "free_means",
+    "free_var",
+    item_names
+  )
+)
+
+# Check convergence
+extract.mirt(party_model, "converged")
+
+
+
+party_dif <- DIF(
+  party_model,
+  which.par = "d",
+  scheme = "drop",
+  items2test = 1:40,
+  p.adjust = "BH"
+)
+
+# Display DIF results
+print(party_dif)
+
+
+
+
+dif_plot_data <- as.data.frame(party_dif)
+
+# Add image identification
+dif_plot_data$image_id <- rownames(dif_plot_data)
+
+# Calculate -log10 adjusted p-values
+dif_plot_data <- dif_plot_data %>%
+  mutate(
+    adj_p = as.numeric(adj_p),
+
+    neg_log_p = -log10(
+      pmax(adj_p, .Machine$double.xmin)
+    ),
+
+    significance = ifelse(
+      adj_p < 0.05,
+      "Significant DIF",
+      "Not significant"
+    )
+  )
+
+
+
+dif_graph <- ggplot(
+  dif_plot_data,
+  aes(
+    x = neg_log_p,
+    y = reorder(image_id, neg_log_p),
+    fill = significance
+  )
+) +
+
+  geom_col() +
+
+  # Statistical significance threshold
+  geom_vline(
+    xintercept = -log10(0.05),
+    linetype = "dashed",
+    color = "black"
+  ) +
+
+  scale_fill_manual(
+    values = c(
+      "Significant DIF" = "#00B8B8",
+      "Not significant" = "#F8766D"
+    )
+  ) +
+
+  labs(
+    title = "DIF Across Political Images",
+    x = "Adjusted P-Value",
+    y = "Political Image ID",
+    fill = "DIF Result"
+  ) +
+
+  theme_minimal() +
+
+  theme(
+    plot.title = element_text(
+      hjust = 0.5,
+      size = 16
+    ),
+    axis.text.y = element_text(size = 8),
+    legend.position = "right"
+  )
+
+print(dif_graph)
+
+direction_analysis <- data %>%
+  filter(
+    image_id %in% c("441_real.jpeg", "435.jpg"),
+    party_id_r %in% c("Democrat", "Republican"),
+    !is.na(accurate)
+  ) %>%
+  group_by(image_id, party_id_r) %>%
+  summarise(
+    responses = n(),
+    accuracy = mean(accurate) * 100,
+    .groups = "drop"
+  )
+
+print(direction_analysis)
+
+
+
+```
+
+
+
